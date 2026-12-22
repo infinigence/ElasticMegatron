@@ -2,7 +2,7 @@ from typing import Dict, List
 from contextlib import contextmanager
 import torch
 from .mpu_state import MPUState, get_union_world_group
-from .training_state import TrainingState
+from .training_state import TrainingState, synchronize_optimizer_group_steps
 from .parallel_strategy import ParallelStrategy
 
 from megatron.training.global_vars import get_args
@@ -175,6 +175,11 @@ class MegatronStateManager:
         dst_megatron_state: MegatronState = self._parallel_strategy_to_megatron_state[
             str(new_parallel_strategy)
         ]
+        # Collect owner steps while the source DP groups are still active.
+        if src_megatron_state.training_state is not None and not is_meta_device:
+            synchronize_optimizer_group_steps(
+                src_megatron_state.training_state.optimizers
+            )
         self.apply(parallel_strategy=new_parallel_strategy)
 
         # Get union world group and ranks
