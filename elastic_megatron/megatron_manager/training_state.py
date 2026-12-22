@@ -378,12 +378,55 @@ def load_state_dict_with_no_step(lr: OptimizerParamScheduler, state_dict: Dict):
     OptimizerParamScheduler.step = origin_step
 
 
-def update_state_dict(
-    src_state_dict: Dict, dst_state_dict: Dict, exclude_keys: List[str] = ["params"]
-):
-    for key, value in src_state_dict.items():
-        if key not in exclude_keys:
-            dst_state_dict[key] = value
+def _set_group_step(group: dict, step: int | torch.Tensor | None) -> None:
+    """Restore the counter without sharing storage with a cached strategy."""
+    if step is None:
+        group.pop("step", None)
+        return
+    if torch.is_tensor(step):
+        previous = group.get("step")
+        if torch.is_tensor(previous):
+            device = previous.device
+        elif group["params"]:
+            device = group["params"][0].device
+        else:
+            device = step.device
+        step = step.to(device=device, copy=True)
+    group["step"] = step
+
+
+def synchronize_optimizer_group_steps(optimizers: list[MegatronOptimizer]) -> None:
+    """Resolve FusedAdam steps from shard owners before rank zero broadcasts them."""
+    for optimizer in optimizers:
+        dp_group = getattr(optimizer, "data_parallel_group", None)
+        if dp_group is None:
+            continue
+
+        # FusedAdam skips empty groups. Their cached step can lag arbitrarily.
+        groups = optimizer.optimizer.param_groups
+        local = []
+        for group in groups:
+            step = group.get("step")
+            if torch.is_tensor(step):
+                step = step.detach().cpu()
+            local.append((bool(group["params"]), step))
+
+        gathered = [None] * torch.distributed.get_world_size(group=dp_group)
+        torch.distributed.all_gather_object(gathered, local, group=dp_group)
+        if any(len(entry) != len(groups) for entry in gathered):
+            raise RuntimeError(
+                "Optimizer group counts differ across the source DP group"
+            )
+
+        for index, group in enumerate(groups):
+            owners = [entry[index][1] for entry in gathered if entry[index][0]]
+            step = owners[0] if owners else None
+            if any(other != step for other in owners[1:]):
+                raise RuntimeError(
+                    f"Optimizer group {index} has inconsistent steps across shard owners: {owners}"
+                )
+            if not group["params"]:
+                _set_group_step(group, step)
 
 
 def update_optimizer_by_state_dict(
@@ -396,7 +439,10 @@ def update_optimizer_by_state_dict(
     for opt_param_group, state_param_group in zip(
         torch_optimizer.param_groups, state_param_groups
     ):
-        update_state_dict(state_param_group, opt_param_group)
+        _set_group_step(opt_param_group, state_param_group.get("step"))
+        for key, value in state_param_group.items():
+            if key not in ("params", "step"):
+                opt_param_group[key] = value
 
 
 def update_optimizer_and_opt_param_scheduler(
@@ -406,19 +452,8 @@ def update_optimizer_and_opt_param_scheduler(
     dst_opt_param_scheduler: OptimizerParamScheduler,
 ):
     for src_optimizer, dst_optimizer in zip(src_optimizers, dst_optimizers):
-        src_state_dict = src_optimizer.state_dict()
-        dst_state_dict = dst_optimizer.state_dict()
-
-        # Update optimizer.state_dict()
-        for id in range(len(src_state_dict["optimizer"]["param_groups"])):
-            update_state_dict(
-                src_state_dict["optimizer"]["param_groups"][id],
-                dst_state_dict["optimizer"]["param_groups"][id],
-            )
-
-        # Update optimizer.param_groups
         update_optimizer_by_state_dict(
-            dst_optimizer, dst_state_dict["optimizer"]["param_groups"]
+            dst_optimizer, src_optimizer.state_dict()["optimizer"]["param_groups"]
         )
 
     # Update opt_param_scheduler
